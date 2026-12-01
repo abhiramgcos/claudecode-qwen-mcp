@@ -1,0 +1,42 @@
+[Unit]
+Description=llama.cpp Qwen 3.5 9B Coding Agent Server
+After=network-online.target nvfancontrol.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=YOUR_USER
+Group=YOUR_USER
+# Reclaim page cache and lock Orin clocks before model load (runs as root)
+ExecStartPre=+/bin/sh -c 'sync && echo 3 > /proc/sys/vm/drop_caches && /usr/bin/jetson_clocks'
+# Notes vs. the original recipe:
+#   --load-mode none replaces the removed --no-mmap flag
+#   -ub 256 (not 512): with 512 the compute buffer does not fit next to the GNOME desktop at 64K context
+#   --api-key-file: clients must send "Authorization: Bearer <key>" (key in ~/.config/llama-agent/api-key)
+ExecStart=/home/YOUR_USER/llama.cpp-latest/build/bin/llama-server \
+  --host 0.0.0.0 \
+  --port 8080 \
+  -m /home/YOUR_USER/models/Qwen3.5-9B-IQ4_XS.gguf \
+  --alias qwen3.5-9b \
+  --no-mmproj \
+  --load-mode none \
+  -ngl 99 \
+  --fit off \
+  -c 65536 \
+  -b 2048 \
+  -ub 256 \
+  -fa on \
+  -ctk q8_0 -ctv q4_0 \
+  --parallel 1 \
+  --cache-ram 512 \
+  --reasoning off \
+  --jinja \
+  --no-webui \
+  --metrics \
+  --api-key-file /home/YOUR_USER/.config/llama-agent/api-key
+Restart=on-failure
+RestartSec=5
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target
