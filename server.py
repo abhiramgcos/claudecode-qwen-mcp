@@ -76,6 +76,62 @@ async def _request(method: str, path: str, *, auth: bool = True, **kwargs) -> ht
     raise RuntimeError(f"Could not reach the Jetson llama-server ({', '.join(bases)}): {last_err}")
 
 
+async def _stream_chat(body: dict, on_tokens=None) -> dict:
+    """POST a streaming chat completion and collect it.
+
+    Streaming keeps bytes flowing, so a proxy in front of the server (e.g. a Cloudflare
+    tunnel) doesn't time out on long answers. Retries only while nothing was sent yet.
+    Returns {"text", "finish_reason", "usage", "timings"}; raises RuntimeError on failure.
+    """
+    headers = {"Authorization": f"Bearer {_api_key()}"}
+    body = {**body, "stream": True, "stream_options": {"include_usage": True}, "return_progress": True}
+    bases = [PRIMARY_URL] + ([FALLBACK_URL] if FALLBACK_URL else [])
+    last_err: Exception | None = None
+    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+        for base in bases:
+            for _ in range(3):  # mDNS (.local) resolution on Windows fails intermittently
+                try:
+                    async with client.stream("POST", base + "/v1/chat/completions",
+                                             headers=headers, json=body) as r:
+                        return await _read_stream(r, on_tokens)
+                except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                    last_err = e
+                    await asyncio.sleep(0.5)
+    raise RuntimeError(f"Could not reach the Jetson llama-server ({', '.join(bases)}): {last_err}")
+
+
+async def _read_stream(r: httpx.Response, on_tokens=None) -> dict:
+    if r.status_code != 200:
+        text = (await r.aread()).decode("utf-8", "replace")
+        raise RuntimeError(f"HTTP {r.status_code} from Jetson llama-server: {text[:500]}")
+    parts: list[str] = []
+    out: dict = {"finish_reason": None, "usage": {}, "timings": {}}
+    finished = False
+    async for line in r.aiter_lines():
+        if not line.startswith("data:"):  # blank lines and ":" keep-alive pings
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            finished = True
+            break
+        ev = json.loads(payload)
+        if "error" in ev:
+            raise RuntimeError(f"Jetson llama-server error: {json.dumps(ev['error'])[:500]}")
+        out["usage"] = ev.get("usage") or out["usage"]
+        out["timings"] = ev.get("timings") or out["timings"]
+        for choice in ev.get("choices") or []:
+            chunk = (choice.get("delta") or {}).get("content")
+            if chunk:
+                parts.append(chunk)
+                if on_tokens:
+                    on_tokens(len(parts))
+            out["finish_reason"] = choice.get("finish_reason") or out["finish_reason"]
+    if not finished and not out["finish_reason"]:
+        raise RuntimeError(f"Connection closed before the answer finished ({len(parts)} chunks received)")
+    out["text"] = "".join(parts)
+    return out
+
+
 # ---------------------------------------------------------------- files
 
 def _write_json(path: Path, data: dict) -> None:
@@ -209,30 +265,36 @@ async def _run(prompt: str, system: str, max_tokens: int, temperature: float, la
             "temperature": temperature,
         }
         t0 = time.monotonic()
-        req = asyncio.create_task(_request("POST", "/v1/chat/completions", json=body))
-        while not req.done():  # progress pings keep the client informed during long generations
-            await asyncio.wait({req}, timeout=5)
-            if not req.done():
-                await say(f"generating on Jetson, {time.monotonic() - t0:.0f}s")
-        r = req.result()
+        count = 0
+
+        def on_tokens(n: int):
+            nonlocal count
+            count = n
+
+        req = asyncio.create_task(_stream_chat(body, on_tokens))
+        try:
+            while not req.done():  # progress pings keep the client informed during long generations
+                await asyncio.wait({req}, timeout=5)
+                if not req.done():
+                    await say(f"generating on Jetson, {time.monotonic() - t0:.0f}s"
+                              + (f", ~{count} tokens" if count else ", reading prompt"))
+        finally:
+            req.cancel()  # no effect if finished; otherwise stops the Jetson generating for nobody
+        data = req.result()
         elapsed = time.monotonic() - t0
     except Exception as e:
-        return {"status": "error", "error": str(e)}
+        return {"status": "error", "error": str(e) or type(e).__name__}
     finally:
         turn.release()
 
-    if r.status_code != 200:
-        return {"status": "error", "error": f"HTTP {r.status_code} from Jetson llama-server: {r.text[:500]}"}
-    data = r.json()
-    choice = data["choices"][0]
-    u = data.get("usage", {})
-    tps = data.get("timings", {}).get("predicted_per_second")
+    u = data["usage"]
+    tps = data["timings"].get("predicted_per_second")
     stats = (f"[qwen3.5-9b on Jetson: {u.get('prompt_tokens', '?')} prompt + "
              f"{u.get('completion_tokens', '?')} output tokens, {elapsed:.1f}s"
              + (f", {tps:.1f} tok/s" if tps else "")
              + (f", waited {waited:.0f}s for turn" if waited >= 1 else "")
-             + (", stopped at max_tokens" if choice.get("finish_reason") == "length" else "") + "]")
-    return {"status": "done", "text": choice["message"].get("content") or "", "stats": stats}
+             + (", stopped at max_tokens" if data["finish_reason"] == "length" else "") + "]")
+    return {"status": "done", "text": data["text"], "stats": stats}
 
 
 def _format(res: dict) -> str:
